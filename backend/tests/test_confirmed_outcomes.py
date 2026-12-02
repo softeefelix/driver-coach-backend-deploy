@@ -254,19 +254,19 @@ def cab(monkeypatch):
     def load(*args, **kwargs):
         return {"choice": latch.get("choice"), "driverProgress": dict(held)}
 
+    def _keep(raw):
+        if isinstance(raw, dict):
+            held.clear()
+            held.update(raw)
+
     def append(*args, **kwargs):
         advice = args[3] if len(args) > 3 else kwargs.get("advice") or {}
-        raw = (advice.get("state") or {}).get("driverProgress")
-        if isinstance(raw, dict):
-            held["revision"] = raw.get("revision") or 0
-            held["targetOrder"] = raw.get("targetOrder")
+        raw = (advice.get("state") or {}).get("driverProgress") if isinstance(advice, dict) else None
+        _keep(raw)
         return "audit"
 
     def resolving(*args, **kwargs):
-        raw = kwargs.get("driver_progress")
-        if isinstance(raw, dict):
-            held["revision"] = raw.get("revision") or 0
-            held["targetOrder"] = raw.get("targetOrder")
+        _keep(kwargs.get("driver_progress"))
         return resolve(*args, **kwargs)
 
     monkeypatch.setattr(service, "connect", connect)
