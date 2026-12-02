@@ -172,24 +172,24 @@ def is_repeat(plan, progress, outcome, stop_order, served, skipped) -> bool:
 def accepts_outcome(plan, progress, stop_order, served=(), skipped=()) -> bool:
     """Whether a new Done/Skip of ``stop_order`` may be written.
 
-    A published pin (target or advised) must match. An explicit null advised
-    pin is an event and rejects every planned stop. When the key was never
-    stored and there is no target, any still-open plan stop is accepted: that
-    is a session from before this field, and the shipped iPad posts its own pin.
+    The published pin (explicit target or known advised stop) may change
+    outcome. Back lands on a skipped or done pin, and the other button must
+    write and then advance. ``is_repeat`` still turns a second tap of the
+    same outcome into a no-op.
+
+    A missing ``advisedStopOrder`` and no target means a pre-deploy session:
+    any still-open plan stop is accepted, and a replay of a stop that is
+    already finished is not, so that replay cannot move the cursor. An
+    explicit null advised pin is an event and rejects every planned stop.
     """
     if plan_stop(plan, stop_order) is None:
         return False
+    if _known_pin(plan, progress, stop_order):
+        return True
     if stop_order in set(served or ()) or stop_order in set(skipped or ()):
         return False
     current = normalize(progress)
-    target_ok = plan_stop(plan, current["targetOrder"]) is not None
-    has_advised = "advisedStopOrder" in current
-    advised_ok = has_advised and plan_stop(plan, current.get("advisedStopOrder")) is not None
-    if target_ok and stop_order == current["targetOrder"]:
-        return True
-    if advised_ok and stop_order == current["advisedStopOrder"]:
-        return True
-    if target_ok or has_advised:
+    if "advisedStopOrder" in current or plan_stop(plan, current["targetOrder"]) is not None:
         return False
     return True
 
@@ -263,19 +263,21 @@ def sync_client_pin(progress, shown) -> dict:
 
     A poll that does not raise ``progressRevision`` leaves a missing
     ``advisedStopOrder`` missing, so a pre-deploy session can still Done the
-    stop the iPad is holding. An explicit target is that pin. A newer
-    null-target snapshot adopts ``shown`` (null when the pin is an event).
+    stop the iPad is holding. An explicit target is that pin.
     ``forwardExhausted`` does not adopt the chooser's earlier stop.
+
+    ``shown`` is the chooser's pin. It is not copied onto ``advisedStopOrder``.
+    ``bump`` sets ``adoptedRevision`` equal to ``revision`` on every cursor
+    write, so a poll must not treat ``revision > adoptedRevision`` as a
+    reason to publish ``shown``. The shipped iPad follows an integer
+    ``nextStop`` when the revision increased and the target is null. Filling
+    the advised pin from the chooser there would 409 the pin it was holding.
     """
+    del shown  # chooser output; deliberately not stored. See docstring.
     current = normalize(progress)
-    shown = _order(shown)
     revision = current["revision"]
     if _order(current.get("targetOrder")) is not None:
         _write_advised(current, current["targetOrder"])
-    elif current.get("forwardExhausted"):
-        pass
-    elif "adoptedRevision" in current and revision > current["adoptedRevision"]:
-        _write_advised(current, shown)
     if current.get("adoptedRevision") != revision:
         current["adoptedRevision"] = revision
     return current

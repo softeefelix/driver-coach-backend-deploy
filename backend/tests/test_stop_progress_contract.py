@@ -590,6 +590,137 @@ def test_shipped_client_walks_a_route_without_a_409_loop_or_a_backward_jump(cab)
     assert service.do_route(SID)["route"]["nextStop"]["stopOrder"] == 3
 
 
+class _Walk:
+    """Shipped-build cursor: local pin, Back via set-target, Done/Skip of that pin."""
+
+    def __init__(self, cab):
+        plan = [pin(order) for order in range(1, 5)]
+        _reset(cab, plan)
+        cab["events"]["rows"] = []
+        cab["minutes"]["now"] = 8 * 60
+        self.local = 1
+        self.snapshot = None
+
+    def poll(self):
+        body = service.do_route(SID)
+        self.local, self.snapshot = _shipped_cursor(self.local, self.snapshot, body)
+        return body
+
+    def outcome(self, kind):
+        return service.do_stop_outcome(service.StopOutcomeRequest(
+            session_id=SID, stop_order=self.local, outcome=kind,
+            expected_revision=self.snapshot,
+        ))
+
+    def back(self):
+        body = service.do_set_target(service.SetTargetRequest(
+            session_id=SID, stop_order=self.local - 1, expected_revision=self.snapshot,
+        ))
+        self.local, self.snapshot = _shipped_cursor(self.local, self.snapshot, body)
+        return body
+
+
+def test_skip_then_back_then_done_advances(cab):
+    walk = _Walk(cab)
+    walk.poll()
+    walk.outcome("skip")
+    walk.poll()
+    assert walk.local == 2
+    walk.back()
+    assert walk.local == 1
+    assert cab["store"].skipped == [1]
+    # Same button again is a no-op. The other button must write and move forward.
+    repeat = walk.outcome("skip")
+    assert repeat["progressRevision"] == walk.snapshot
+    assert cab["store"].skipped == [1]
+    assert walk.local == 1
+    done = walk.outcome("done")
+    assert done["currentStopOrder"] == 2
+    assert cab["store"].served == [1] and cab["store"].skipped == []
+    body = walk.poll()
+    assert walk.local == 2
+    assert body["route"]["driverTarget"]["stopOrder"] == 2
+    assert body["route"]["nextStop"]["stopOrder"] == 2
+
+
+def test_done_then_back_then_skip_advances(cab):
+    walk = _Walk(cab)
+    walk.poll()
+    walk.outcome("done")
+    walk.poll()
+    assert walk.local == 2
+    walk.back()
+    assert walk.local == 1
+    assert cab["store"].served == [1]
+    skipped = walk.outcome("skip")
+    assert skipped["currentStopOrder"] == 2
+    assert cab["store"].skipped == [1] and cab["store"].served == []
+    body = walk.poll()
+    assert walk.local == 2
+    assert body["route"]["driverTarget"]["stopOrder"] == 2
+    assert body["route"]["nextStop"]["stopOrder"] == 2
+
+
+def test_auto_done_of_a_skipped_pin_after_back(cab):
+    walk = _Walk(cab)
+    walk.poll()
+    walk.outcome("skip")
+    walk.poll()
+    walk.outcome("skip")
+    walk.poll()
+    assert walk.local == 3
+    assert cab["store"].skipped == [1, 2]
+    walk.back()
+    assert walk.local == 2
+    # Arrival auto-done posts Done for the pin Back just selected.
+    done = walk.outcome("done")
+    assert done["currentStopOrder"] == 3
+    assert cab["store"].served == [2]
+    assert cab["store"].skipped == [1]
+    body = walk.poll()
+    assert walk.local == 3
+    assert body["route"]["nextStop"]["stopOrder"] == 3
+    assert body["route"]["driverTarget"]["stopOrder"] == 3
+
+
+def test_revision_gap_does_not_publish_the_chooser_pin(cab):
+    """A future writer that bumps revision alone must not lock Done to the chooser."""
+    plan = [pin(order) for order in range(1, 5)]
+    _reset(cab, plan)
+    cab["events"]["rows"] = []
+    cab["state"].update({
+        "driverProgress": {
+            "revision": 5,
+            "targetOrder": None,
+            "progressVersion": 2,
+            "advisedStopOrder": 4,
+            "adoptedRevision": 3,
+        },
+    })
+    held = _poll(cab, 8 * 60)
+    assert held["route"]["nextStop"]["stopOrder"] == 1
+    assert held["route"]["advisedStopOrder"] == 4
+    assert held["route"]["progressRevision"] == 5
+    cab["state"].clear()
+    cab["state"].update({
+        "driverProgress": {
+            "revision": 5,
+            "targetOrder": None,
+            "progressVersion": 2,
+            "adoptedRevision": 3,
+        },
+    })
+    body = _poll(cab, 8 * 60)
+    assert body["route"]["nextStop"]["stopOrder"] == 1
+    assert body["route"]["progressRevision"] == 5
+    assert "advisedStopOrder" not in body["route"]
+    done = service.do_stop_outcome(service.StopOutcomeRequest(
+        session_id=SID, stop_order=4, outcome="done", expected_revision=5,
+    ))
+    assert done["stop_order"] == 4
+    assert cab["store"].served == [4]
+
+
 def test_nudge_uses_the_advised_pin_when_there_is_no_target(cab, monkeypatch):
     plan = [pin(order) for order in range(1, 6)]
     _reset(cab, plan)
