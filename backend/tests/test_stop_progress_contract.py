@@ -11,7 +11,7 @@ from copy import deepcopy
 import pytest
 from fastapi.testclient import TestClient
 
-from app import advisor, decision_store, routes, service
+from app import decision_store, routes, service
 from app.driver_progress import OutcomeConflict, next_open_after
 
 SID = "11111111-1111-1111-1111-111111111111"
@@ -177,55 +177,35 @@ def _shown(body):
         ("after_eight", 20 * 60 + 30),
     ],
 )
-def test_accepted_stop_matches_the_last_poll(cab, label, now):
-    """Morning, pre-dismissal, dismissal, and after 8 PM PT, with a school and an event."""
+def test_poll_does_not_lock_the_ipad_to_the_chooser(cab, label, now):
+    """Morning, pre-dismissal, dismissal, and after 8 PM PT, with a school and an event.
+
+    The chooser may name a different pin. A poll that does not bump
+    progressRevision must not make Done of the iPad's own open stop 409.
+    """
     _reset(cab, deepcopy(SCHOOL_PLAN))
     cab["events"]["rows"] = [dict(CONCERT)]
     body = _poll(cab, now)
     shown = _shown(body)
-    assert body["route"]["advisedStopOrder"] == shown
     assert isinstance(body["route"]["progressVersion"], int)
-    assert "progressRevision" in body["route"]
-    assert "driverTarget" in body["route"]
     assert body["route"]["progressRevision"] == 0
-
-    recomputed = advisor.advise_plan(
-        SCHOOL_PLAN, served_orders=set(), skipped_orders=set(), now_minutes=now, events=[dict(CONCERT)],
-    )["next_stop"]
-    recomputed_order = recomputed.get("stop_order") if isinstance(recomputed, dict) else None
-
-    if shown is None:
-        assert body["route"]["advisedStopOrder"] is None
-        for order in (1, 2, 3):
-            with pytest.raises(OutcomeConflict) as rejected:
-                service.do_stop_outcome(service.StopOutcomeRequest(
-                    session_id=SID, stop_order=order, outcome="done",
-                ))
-            assert rejected.value.current_stop_order is None
-            assert rejected.value.progress_version == body["route"]["progressVersion"]
-        assert cab["store"].served == [] and cab["store"].skipped == []
-        return
-
-    other = next(order for order in (1, 2, 3) if order != shown)
-    with pytest.raises(OutcomeConflict) as rejected:
-        service.do_stop_outcome(service.StopOutcomeRequest(
-            session_id=SID, stop_order=other, outcome="done",
-        ))
-    assert rejected.value.current_stop_order == shown
-    assert rejected.value.progress_version == body["route"]["progressVersion"]
-    if recomputed_order not in (None, shown):
-        with pytest.raises(OutcomeConflict):
-            service.do_stop_outcome(service.StopOutcomeRequest(
-                session_id=SID, stop_order=recomputed_order, outcome="skip",
-            ))
-    assert cab["store"].served == [] and cab["store"].skipped == []
-
+    assert body["route"]["driverTarget"] is None
+    assert "advisedStopOrder" not in body["route"]
+    # The pin the shipped build holds is not required to equal nextStop.
+    held = 1 if shown != 1 else 3
     done = service.do_stop_outcome(service.StopOutcomeRequest(
-        session_id=SID, stop_order=shown, outcome="done",
+        session_id=SID, stop_order=held, outcome="done",
     ))
-    assert done["stop_order"] == shown
-    assert done["currentStopOrder"] == next_open_after(SCHOOL_PLAN, {shown}, set(), shown)
-    assert cab["store"].served == [shown]
+    assert done["stop_order"] == held
+    assert cab["store"].served == [held]
+    again = service.do_route(SID)
+    assert again["route"]["progressRevision"] == done["progressRevision"]
+    if held == SCHOOL_PLAN[-1]["stop_order"]:
+        assert again["route"]["driverTarget"] is None
+        assert again["route"]["nextStop"] is None
+        assert again["route"]["advisedStopOrder"] == held
+    else:
+        assert again["route"]["driverTarget"]["stopOrder"] == done["currentStopOrder"]
 
 
 @pytest.mark.parametrize(
@@ -249,16 +229,15 @@ def test_poll_clock_is_pacific_not_the_host(cab, monkeypatch, instant):
     _reset(cab, deepcopy(SCHOOL_PLAN))
     body = service.do_route(SID)
     assert cab["clock"]() == 20 * 60 + 30
-    assert body["route"]["advisedStopOrder"] == 2
     assert body["route"]["nextStop"]["stopOrder"] == 2
-    with pytest.raises(OutcomeConflict):
-        service.do_stop_outcome(service.StopOutcomeRequest(
-            session_id=SID, stop_order=1, outcome="done",
-        ))
+    assert body["route"]["progressRevision"] == 0
+    assert "advisedStopOrder" not in body["route"]
+    # The host clock would still be on the morning filler. The iPad is too,
+    # and that Done must not 409 just because the chooser moved on to the school.
     done = service.do_stop_outcome(service.StopOutcomeRequest(
-        session_id=SID, stop_order=2, outcome="done",
+        session_id=SID, stop_order=1, outcome="done",
     ))
-    assert done["stop_order"] == 2
+    assert done["stop_order"] == 1
 
 
 def test_done_advances_forward_past_open_and_skipped_stops(cab):
@@ -340,17 +319,22 @@ def test_rejected_outcome_is_409_with_the_resync_body(cab):
     _reset(cab, plan)
     cab["events"]["rows"] = []
     cab["minutes"]["now"] = 8 * 60
-    body = service.do_route(SID)
+    service.do_route(SID)
+    jumped = service.do_set_target(service.SetTargetRequest(
+        session_id=SID, stop_order=1, expected_revision=0,
+    ))
     client = TestClient(service.app)
     refused = client.post("/driver-coach/v1/stop-outcome", json={
         "session_id": SID, "stop_order": 3, "outcome": "done",
+        "expected_revision": jumped["route"]["progressRevision"],
     })
     assert refused.status_code == 409
     assert refused.json() == {
         "error": "outcome_not_current",
-        "currentStopOrder": body["route"]["advisedStopOrder"],
-        "progressVersion": body["route"]["progressVersion"],
+        "currentStopOrder": 1,
+        "progressVersion": jumped["route"]["progressVersion"],
     }
+    assert not isinstance(OutcomeConflict(1, 1), ValueError)
     assert cab["store"].served == [] and cab["store"].skipped == []
     bad = client.post("/driver-coach/v1/stop-outcome", json={
         "session_id": SID, "stop_order": 1, "outcome": "later",
@@ -358,6 +342,7 @@ def test_rejected_outcome_is_409_with_the_resync_body(cab):
     assert bad.status_code == 400
     done = client.post("/driver-coach/v1/stop-outcome", json={
         "session_id": SID, "stop_order": 1, "outcome": "done",
+        "expected_revision": jumped["route"]["progressRevision"],
     })
     assert done.status_code == 200
     repeat = client.post("/driver-coach/v1/stop-outcome", json={
@@ -366,6 +351,14 @@ def test_rejected_outcome_is_409_with_the_resync_body(cab):
     assert repeat.status_code == 200
     assert repeat.json()["progressRevision"] == done.json()["progressRevision"]
     assert cab["store"].served == [1]
+    older = client.post("/driver-coach/v1/stop-outcome", json={
+        "session_id": SID, "stop_order": 1, "outcome": "skip",
+        "expected_revision": done.json()["progressRevision"],
+    })
+    # Skip of the pin just Done is a different outcome. After Done the cursor
+    # has moved on, so this is not a repeat and not the current pin.
+    assert older.status_code == 409
+    assert older.json()["error"] == "outcome_not_current"
 
 
 def test_explicit_target_is_accepted_when_it_differs_from_the_last_advice(cab):
@@ -383,7 +376,9 @@ def test_explicit_target_is_accepted_when_it_differs_from_the_last_advice(cab):
         session_id=SID, stop_order=5, outcome="done", expected_revision=4,
     ))
     assert done["stop_order"] == 5
-    assert done["currentStopOrder"] is None
+    # The cab holds 5. The stale advised pin (1) must not become current.
+    assert done["currentStopOrder"] == 5
+    assert done["advisedStopOrder"] == 5
     assert cab["store"].served == [5]
     _reset(cab, plan)
     cab["state"].update({
@@ -412,3 +407,208 @@ def test_next_open_after_skips_earlier_open_stops():
     assert next_open_after(plan, set(), {2}, 4) == 5
     assert next_open_after(plan, {4}, {2}, 4) == 5
     assert next_open_after(plan, set(), set(), 5) is None
+
+
+def test_predeploy_row_accepts_the_pin_the_old_ipad_holds(cab):
+    """A poll that does not bump progressRevision must not steal the cab's pin."""
+    plan = [pin(order) for order in range(1, 6)]
+    _reset(cab, plan)
+    cab["events"]["rows"] = []
+    cab["state"].update({"driverProgress": {"revision": 4, "targetOrder": None}})
+    body = _poll(cab, 8 * 60)
+    assert body["route"]["progressRevision"] == 4
+    assert body["route"]["nextStop"]["stopOrder"] == 1
+    assert "advisedStopOrder" not in body["route"]
+    done = service.do_stop_outcome(service.StopOutcomeRequest(
+        session_id=SID, stop_order=4, outcome="done", expected_revision=4,
+    ))
+    assert done["stop_order"] == 4
+    assert cab["store"].served == [4]
+
+
+def test_done_of_the_last_stop_arms_end_route_instead_of_jumping_back(cab):
+    plan = [pin(order) for order in range(1, 4)]
+    _reset(cab, plan)
+    cab["events"]["rows"] = []
+    service.do_route(SID)
+    service.do_set_target(service.SetTargetRequest(
+        session_id=SID, stop_order=3, expected_revision=0,
+    ))
+    done = service.do_stop_outcome(service.StopOutcomeRequest(
+        session_id=SID, stop_order=3, outcome="done", expected_revision=1,
+    ))
+    body = service.do_route(SID)
+    assert body["route"]["nextStop"] is None
+    assert body["route"]["driverTarget"] is None
+    assert body["route"]["progressRevision"] == done["progressRevision"]
+    assert 1 in body["route"]["remainingStopOrders"]
+    assert 2 in body["route"]["remainingStopOrders"]
+    # finishIfTerminal: a non-integer target and a non-integer nextStop, cursor still on the last pin.
+    assert not isinstance(
+        (body["route"]["driverTarget"] or {}).get("stopOrder") if body["route"]["driverTarget"] else None,
+        int,
+    )
+    repeat = service.do_stop_outcome(service.StopOutcomeRequest(
+        session_id=SID, stop_order=3, outcome="done", expected_revision=0,
+    ))
+    assert repeat["progressRevision"] == done["progressRevision"]
+    with pytest.raises(OutcomeConflict) as older:
+        service.do_stop_outcome(service.StopOutcomeRequest(
+            session_id=SID, stop_order=1, outcome="done",
+            expected_revision=body["route"]["progressRevision"],
+        ))
+    assert older.value.progress_version == body["route"]["progressVersion"]
+    assert not isinstance(older.value, ValueError)
+    started = service.do_start_over(service.StartOverRequest(
+        session_id=SID, expected_revision=body["route"]["progressRevision"],
+    ))
+    assert started["route"]["nextStop"]["stopOrder"] == 1
+    assert started["route"]["driverTarget"]["stopOrder"] == 1
+    assert service.do_route(SID)["route"]["nextStop"]["stopOrder"] == 1
+
+
+def test_event_pin_null_rejects_a_planned_stop(cab):
+    plan = [pin(order) for order in range(1, 4)]
+    _reset(cab, plan)
+    cab["events"]["rows"] = [dict(CONCERT)]
+    cab["state"].update({
+        "driverProgress": {
+            "revision": 2,
+            "targetOrder": None,
+            "progressVersion": 5,
+            "advisedStopOrder": None,
+            "adoptedRevision": 2,
+        },
+    })
+    body = _poll(cab, 15 * 60 + 20)
+    assert "advisedStopOrder" in body["route"]
+    assert body["route"]["advisedStopOrder"] is None
+    assert body["route"]["progressRevision"] == 2
+    with pytest.raises(OutcomeConflict):
+        service.do_stop_outcome(service.StopOutcomeRequest(
+            session_id=SID, stop_order=1, outcome="done", expected_revision=2,
+        ))
+    refused = TestClient(service.app).post("/driver-coach/v1/stop-outcome", json={
+        "session_id": SID, "stop_order": 1, "outcome": "done", "expected_revision": 2,
+    })
+    assert refused.status_code == 409
+    assert refused.json() == {
+        "error": "outcome_not_current",
+        "currentStopOrder": None,
+        "progressVersion": body["route"]["progressVersion"],
+    }
+    assert cab["store"].served == []
+
+
+def _shipped_cursor(local, snapshot_revision, body):
+    """driverCursorOrder from build 202611101158."""
+    route = body["route"]
+    revision = route["progressRevision"]
+    target = route.get("driverTarget") if isinstance(route.get("driverTarget"), dict) else None
+    target_order = target.get("stopOrder") if target else None
+    nxt = route.get("nextStop") if isinstance(route.get("nextStop"), dict) else None
+    advised = nxt.get("stopOrder") if nxt else None
+    if isinstance(target_order, int):
+        local = target_order
+    elif (
+        isinstance(snapshot_revision, int)
+        and isinstance(revision, int)
+        and revision > snapshot_revision
+        and isinstance(advised, int)
+    ):
+        local = advised
+    return local, revision
+
+
+def test_shipped_client_walks_a_route_without_a_409_loop_or_a_backward_jump(cab):
+    plan = [pin(order) for order in range(1, 6)]
+    _reset(cab, plan)
+    cab["events"]["rows"] = []
+    cab["minutes"]["now"] = 8 * 60
+    local, snapshot = 1, None
+
+    def poll():
+        nonlocal local, snapshot
+        body = service.do_route(SID)
+        before = local
+        local, snapshot = _shipped_cursor(local, snapshot, body)
+        return body, before
+
+    first, _ = poll()
+    assert local == 1
+    assert first["route"]["progressRevision"] == 0
+    assert "advisedStopOrder" not in first["route"]
+
+    service.do_stop_outcome(service.StopOutcomeRequest(
+        session_id=SID, stop_order=local, outcome="done", expected_revision=snapshot,
+    ))
+    after_done, before = poll()
+    assert local == 2 and local >= before
+    assert after_done["route"]["driverTarget"]["stopOrder"] == 2
+
+    service.do_stop_outcome(service.StopOutcomeRequest(
+        session_id=SID, stop_order=local, outcome="skip", expected_revision=snapshot,
+    ))
+    after_skip, before = poll()
+    assert local == 3 and local >= before
+
+    jumped = service.do_set_target(service.SetTargetRequest(
+        session_id=SID, stop_order=5, expected_revision=snapshot,
+    ))
+    local, snapshot = _shipped_cursor(local, snapshot, jumped)
+    assert local == 5
+    held, before = poll()
+    assert local == 5 and local >= before
+    assert held["route"]["nextStop"]["stopOrder"] == 5
+    assert 3 in held["route"]["remainingStopOrders"]
+
+    service.do_stop_outcome(service.StopOutcomeRequest(
+        session_id=SID, stop_order=local, outcome="done", expected_revision=snapshot,
+    ))
+    finished, before = poll()
+    assert local == before == 5
+    assert finished["route"]["nextStop"] is None
+    assert finished["route"]["driverTarget"] is None
+    assert 3 in finished["route"]["remainingStopOrders"]
+    repeat = service.do_stop_outcome(service.StopOutcomeRequest(
+        session_id=SID, stop_order=5, outcome="done", expected_revision=0,
+    ))
+    assert repeat["progressRevision"] == finished["route"]["progressRevision"]
+    with pytest.raises(OutcomeConflict):
+        service.do_stop_outcome(service.StopOutcomeRequest(
+            session_id=SID, stop_order=3, outcome="done",
+            expected_revision=finished["route"]["progressRevision"],
+        ))
+    refetched, before = poll()
+    assert local == before == 5
+    assert refetched["route"]["nextStop"] is None
+    back = service.do_set_target(service.SetTargetRequest(
+        session_id=SID, stop_order=3, expected_revision=refetched["route"]["progressRevision"],
+    ))
+    local, snapshot = _shipped_cursor(local, snapshot, back)
+    assert local == 3
+    assert service.do_route(SID)["route"]["nextStop"]["stopOrder"] == 3
+
+
+def test_nudge_uses_the_advised_pin_when_there_is_no_target(cab, monkeypatch):
+    plan = [pin(order) for order in range(1, 6)]
+    _reset(cab, plan)
+    cab["events"]["rows"] = []
+    cab["state"].update({
+        "driverProgress": {
+            "revision": 1,
+            "targetOrder": None,
+            "progressVersion": 1,
+            "advisedStopOrder": 4,
+            "adoptedRevision": 1,
+        },
+    })
+    seen = {}
+
+    def spy(cur, **kwargs):
+        seen["current"] = kwargs.get("current_order")
+        return []
+
+    monkeypatch.setattr(service.nudge_suggestions, "for_poll", spy)
+    service.do_route(SID)
+    assert seen["current"] == 4

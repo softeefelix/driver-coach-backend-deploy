@@ -804,13 +804,21 @@ def resolve_live_route(
         if nearest is not None:
             stop = dict(nearest)
             legacy_index = next((i for i, candidate in enumerate(stops) if candidate is nearest), None)
-    # Persist the stop this response will show, after the driver pin. The
-    # outcome check reads that stored order instead of asking the chooser again.
+    # The forward list is finished and the driver has not jumped back. The
+    # shipped iPad follows an integer nextStop whenever the revision increased
+    # and the target is null, so the chooser must not hand it an earlier stop.
+    if isinstance(driver_progress, dict) and driver_progress.get("forwardExhausted") is True:
+        held_target = driver_progress.get("targetOrder")
+        if isinstance(held_target, bool) or not isinstance(held_target, int):
+            stop = None
+            driver_pinned = False
+    # Record only the pin that build will post. A routine poll does not copy
+    # the chooser's stop into advisedStopOrder.
     advice_persisted = False
     if use_chooser and isinstance(advice, dict) and isinstance(advice.get("state"), dict):
-        from .driver_progress import merge_into_advice, remember_advised, shown_order
+        from .driver_progress import merge_into_advice, shown_order, sync_client_pin
         if isinstance(driver_progress, dict):
-            updated = remember_advised(driver_progress, shown_order(stop))
+            updated = sync_client_pin(driver_progress, shown_order(stop))
             driver_progress.clear()
             driver_progress.update(updated)
             merge_into_advice(advice, driver_progress)

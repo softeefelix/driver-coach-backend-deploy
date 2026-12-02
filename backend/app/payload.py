@@ -536,9 +536,13 @@ def build_route_payload(
                              Increases when that stop or the driver cursor changes.
                              A repeat poll of the same pin does not increase it.
       - route.advisedStopOrder
-                             planned stop_order the last poll showed the iPad, or
-                             null when that pin is an event (no planned order).
-                             Done/Skip accepts this order or route.driverTarget.
+                             planned stop the shipped iPad will post. Omitted
+                             until a pin has been published. null means the
+                             published pin is an event, which is not the same
+                             as the key being absent. Done/Skip accepts this
+                             order or route.driverTarget. A session that has
+                             never stored the key, and has no driver target,
+                             still accepts any open plan stop.
       - route.driverTarget   {stopOrder, source:"driver"} when the driver has an
                              explicit current pin, or null when the chooser is the
                              cursor. Source driver applies only to this explicit

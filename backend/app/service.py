@@ -99,11 +99,12 @@ from .driver_progress import (
     first_stop_order,
     from_state,
     next_open_after,
+    is_repeat,
     plan_stop,
-    remember_advised,
     require_revision,
     shown_order,
     stamp,
+    sync_client_pin,
 )
 from .payload import build_plan_stops, build_route_payload, build_session_payload, friendly_stop_name
 from .refcore import DRIVING
@@ -397,15 +398,17 @@ def _plan_rows(raw) -> list:
 def _outcome_payload(session_id: str, outcome: str, stop_order: int, plan, progress) -> dict:
     """Current cursor after a Done/Skip, including a repeat that changed nothing."""
     current = from_state({"driverProgress": progress})
-    return {
+    body = {
         "session_id": session_id,
         "outcome": outcome,
         "stop_order": stop_order,
         "progressRevision": current["revision"],
         "progressVersion": current["progressVersion"],
-        "advisedStopOrder": current["advisedStopOrder"],
         "currentStopOrder": cursor_order(plan, current),
     }
+    if "advisedStopOrder" in current:
+        body["advisedStopOrder"] = current["advisedStopOrder"]
+    return body
 
 
 def do_stop_outcome(req: StopOutcomeRequest, schema: str = DEFAULT_SCHEMA) -> dict:
@@ -436,14 +439,13 @@ def do_stop_outcome(req: StopOutcomeRequest, schema: str = DEFAULT_SCHEMA) -> di
             from .decision_store import append, load
             state = load(cur, req.session_id, schema)
             progress = from_state(state)
-            # A second tap of the same button is the same outcome, not a conflict.
-            if req.outcome == "done" and req.stop_order in served:
-                return _outcome_payload(req.session_id, req.outcome, req.stop_order, plan, progress)
-            if req.outcome == "skip" and req.stop_order in skipped:
+            # A second tap of the stop just completed, or of the pin the cab is
+            # on, changes nothing. An older served stop is a conflict.
+            if is_repeat(plan, progress, req.outcome, req.stop_order, served, skipped):
                 return _outcome_payload(req.session_id, req.outcome, req.stop_order, plan, progress)
             if req.expected_revision is not None:
                 require_revision(progress, req.expected_revision)
-            if not accepts_outcome(plan, progress, req.stop_order):
+            if not accepts_outcome(plan, progress, req.stop_order, served, skipped):
                 raise OutcomeConflict(cursor_order(plan, progress), progress["progressVersion"])
             if req.outcome == "done":
                 served.add(req.stop_order)
@@ -457,8 +459,13 @@ def do_stop_outcome(req: StopOutcomeRequest, schema: str = DEFAULT_SCHEMA) -> di
                 (json.dumps(sorted(served)), json.dumps(sorted(skipped)), req.session_id),
             )
             # Forward only. An earlier open stop stays open until Jump, Back,
-            # or Start over. Nothing later means the cursor is clear.
-            progress = bump(progress, next_open_after(plan, served, skipped, req.stop_order))
+            # or Start over. Nothing later means the forward list is finished:
+            # the next poll must not hand the iPad that earlier stop.
+            nxt = next_open_after(plan, served, skipped, req.stop_order)
+            progress = dict(progress)
+            progress["lastOutcomeOrder"] = req.stop_order
+            progress["lastOutcome"] = req.outcome
+            progress = bump(progress, nxt, exhausted=nxt is None)
             stored = dict(state) if isinstance(state, dict) else {}
             stored["driverProgress"] = progress
             append(cur, req.session_id, schema, {
@@ -653,15 +660,18 @@ def remaining_master_orders(plan, served_orders, skipped_orders) -> list[int]:
 
 def _cursor_payload(plan, served, skipped, progress) -> dict:
     current = from_state({"driverProgress": progress})
-    return {
+    payload = {
         "session_outcomes": session_outcome_snapshot(served, skipped),
         "remaining_stop_orders": remaining_master_orders(plan, served, skipped),
         "plan_stops": build_plan_stops(plan, served, skipped),
         "progress_revision": current["revision"],
         "driver_target": current["targetOrder"],
         "progress_version": current["progressVersion"],
-        "advised_stop_order": current["advisedStopOrder"],
     }
+    # Omitted when the session has never published a pin. Null is an event.
+    if "advisedStopOrder" in current:
+        payload["advised_stop_order"] = current["advisedStopOrder"]
+    return payload
 
 
 def _publish_progress(cur, session_id: str, schema: str, progress) -> None:
@@ -673,12 +683,12 @@ def _publish_progress(cur, session_id: str, schema: str, progress) -> None:
     else:
         state = dict(state)
     state["driverProgress"] = stamp(progress)
+    stored = state["driverProgress"]
+    audit = {"kind": "advised-stop", "progressVersion": stored["progressVersion"]}
+    if "advisedStopOrder" in stored:
+        audit["advisedStopOrder"] = stored["advisedStopOrder"]
     append(cur, session_id, schema, {
-        "audit": {
-            "kind": "advised-stop",
-            "advisedStopOrder": state["driverProgress"]["advisedStopOrder"],
-            "progressVersion": state["driverProgress"]["progressVersion"],
-        },
+        "audit": audit,
         "state": state,
     })
 
@@ -690,11 +700,9 @@ def _sync_advised(cur, session_id: str, schema: str, progress, live) -> bool:
     Returns True when a new row was written.
     """
     shown = shown_order(live.get("next_stop") if isinstance(live, dict) else None)
-    persisted = bool(isinstance(live, dict) and live.get("advice_persisted"))
-    changed = progress.get("advisedStopOrder") != shown
-    if not changed and persisted:
+    updated = sync_client_pin(progress, shown)
+    if stamp(updated) == stamp(progress):
         return False
-    updated = remember_advised(progress, shown) if changed else from_state({"driverProgress": progress})
     cur.execute("SAVEPOINT advised_stop_publish")
     try:
         _publish_progress(cur, session_id, schema, updated)
@@ -1045,6 +1053,10 @@ def do_route(session_id: str, schema: str = DEFAULT_SCHEMA) -> dict:
                 target = progress.get("targetOrder") if isinstance(progress, dict) else None
                 if isinstance(target, bool) or not isinstance(target, int):
                     target = None
+                if target is None and isinstance(progress, dict) and "advisedStopOrder" in progress:
+                    advised = progress.get("advisedStopOrder")
+                    if isinstance(advised, int) and not isinstance(advised, bool):
+                        target = advised
                 suggestions = nudge_suggestions.for_poll(
                     cur,
                     session_id=session_id,

@@ -110,23 +110,30 @@ def test_service_poll_outcomes_reconfirm(database, schema, live, monkeypatch):
         with conn.cursor() as cur:
             cur.execute('INSERT INTO driver_coach_session (session_id, plan_snapshot) VALUES (%s,%s::jsonb)', (sid, json.dumps(plan)))
         conn.commit()
-    first = service.do_route(sid, schema)['route']['nextStop']
-    assert first['stopOrder'] == 2 and first['decisionAuditId']
-    with pytest.raises(ValueError):
-        service.do_stop_outcome(service.StopOutcomeRequest(session_id=sid, stop_order=1, outcome='done'), schema)
+    first = service.do_route(sid, schema)
+    assert first['route']['nextStop']['stopOrder'] == 2 and first['route']['nextStop']['decisionAuditId']
+    assert first['route']['progressRevision'] == 0
+    assert 'advisedStopOrder' not in first['route']
+    # The chooser names stop 2. A pre-publish session still accepts the open
+    # stop the shipped iPad is holding.
+    service.do_stop_outcome(service.StopOutcomeRequest(session_id=sid, stop_order=1, outcome='done'), schema)
     service.do_stop_outcome(service.StopOutcomeRequest(session_id=sid, stop_order=2, outcome='skip'), schema)
-    assert service.do_route(sid, schema)['route']['nextStop']['stopOrder'] == 1
+    finished = service.do_route(sid, schema)
+    assert finished['route']['nextStop'] is None
+    assert finished['route']['driverTarget'] is None
     with connection(schema) as conn:
         with conn.cursor() as cur:
-            cur.execute('SELECT skipped_stop_orders, plan_snapshot FROM driver_coach_session WHERE session_id=%s', (sid,))
-            skipped, stored_plan = cur.fetchone()
-            assert skipped == [2] and stored_plan == plan
+            cur.execute('SELECT served_stop_orders, skipped_stop_orders, plan_snapshot FROM driver_coach_session WHERE session_id=%s', (sid,))
+            served, skipped, stored_plan = cur.fetchone()
+            assert served == [1] and skipped == [2] and stored_plan == plan
     # Reconfirm the exact same route: old binding must not survive the reset.
     monkeypatch.setattr(routes, 'ordered_stops_for_route', lambda *a: plan)
     payload = service.do_confirm_assignment(service.ConfirmAssignmentRequest(session_id=sid, route_cluster_id=42), schema)
     assert payload['route']['nextStop']['stopOrder'] == 2
     service.do_stop_outcome(service.StopOutcomeRequest(session_id=sid, stop_order=2, outcome='done'), schema)
-    assert service.do_route(sid, schema)['route']['nextStop']['stopOrder'] == 1
+    after = service.do_route(sid, schema)
+    assert after['route']['nextStop'] is None
+    assert after['route']['driverTarget'] is None
 
 
 def test_session_lock_serializes_poll_and_outcome(database):

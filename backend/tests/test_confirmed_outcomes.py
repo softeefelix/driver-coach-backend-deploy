@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import pytest
 
 from app import adherence, decision_store, driven_path, liveness, routes, service
+from app.driver_progress import OutcomeConflict
 from app.geotab import haversine_m
 from app.payload import assert_disguise_safe
 
@@ -349,7 +350,7 @@ def test_explicit_done_and_skip_persist_and_reject_a_later_target(cab):
         session_id=SID, stop_order=2, outcome="skip",
     ))
     assert skipped["outcome"] == "skip"
-    with pytest.raises(ValueError):
+    with pytest.raises(OutcomeConflict):
         service.do_stop_outcome(service.StopOutcomeRequest(
             session_id=SID, stop_order=29, outcome="skip",
         ))
@@ -439,7 +440,7 @@ def test_jump_does_not_complete_intervening_stops_and_back_can_target_one(cab):
     assert orders == list(range(1, 30))
     assert 1 in [stop["order"] for stop in moved["map"]["stops"]]
     assert moved["map"]["stops"][0]["order"] == 5
-    with pytest.raises(ValueError):
+    with pytest.raises(OutcomeConflict):
         service.do_stop_outcome(service.StopOutcomeRequest(
             session_id=SID, stop_order=4, outcome="done", expected_revision=1,
         ))
@@ -471,19 +472,29 @@ def test_jump_does_not_complete_intervening_stops_and_back_can_target_one(cab):
 def test_school_outcome_stays_on_the_advised_stop_until_the_driver_selects_it(cab):
     cab["plan"][0]["kind"] = "school"
     cab["latch"]["choice"] = "stop:2"
-    with pytest.raises(ValueError):
-        service.do_stop_outcome(service.StopOutcomeRequest(
-            session_id=SID, stop_order=1, outcome="done",
-        ))
-    assert cab["store"].outcome_writes == 0
-    chosen = service.do_set_target(service.SetTargetRequest(
-        session_id=SID, stop_order=1, expected_revision=0,
-    ))
-    assert chosen["route"]["driverTarget"]["stopOrder"] == 1
+    # No published pin yet. The shipped iPad posts the stop it is holding.
     service.do_stop_outcome(service.StopOutcomeRequest(
-        session_id=SID, stop_order=1, outcome="done", expected_revision=1,
+        session_id=SID, stop_order=1, outcome="done",
     ))
     assert cab["store"].served == [1]
+    cab["store"].served = []
+    cab["held"].clear()
+    cab["held"].update({"revision": 0, "targetOrder": None})
+    chosen = service.do_set_target(service.SetTargetRequest(
+        session_id=SID, stop_order=2, expected_revision=0,
+    ))
+    assert chosen["route"]["driverTarget"]["stopOrder"] == 2
+    with pytest.raises(OutcomeConflict):
+        service.do_stop_outcome(service.StopOutcomeRequest(
+            session_id=SID, stop_order=1, outcome="done",
+            expected_revision=chosen["route"]["progressRevision"],
+        ))
+    assert cab["store"].served == []
+    service.do_stop_outcome(service.StopOutcomeRequest(
+        session_id=SID, stop_order=2, outcome="done",
+        expected_revision=chosen["route"]["progressRevision"],
+    ))
+    assert cab["store"].served == [2]
     assert cab["store"].skipped == []
 
 
