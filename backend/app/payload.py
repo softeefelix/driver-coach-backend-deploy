@@ -459,6 +459,8 @@ def build_route_payload(
     plan_stops: Optional[list] = None,
     progress_revision: Optional[int] = None,
     driver_target: object = _OMIT,
+    progress_version: object = _OMIT,
+    advised_stop_order: object = _OMIT,
 ) -> dict:
     """The disguise-safe body for GET /driver-coach/v1/route (the live poll).
 
@@ -529,6 +531,18 @@ def build_route_payload(
       - route.progressRevision
                              compare-and-swap counter for Start Over and set-target.
                              A route poll does not increment it.
+      - route.progressVersion
+                             monotonic counter for the stop the poll last showed.
+                             Increases when that stop or the driver cursor changes.
+                             A repeat poll of the same pin does not increase it.
+      - route.advisedStopOrder
+                             planned stop the shipped iPad will post. Omitted
+                             until a pin has been published. null means the
+                             published pin is an event, which is not the same
+                             as the key being absent. Done/Skip accepts this
+                             order or route.driverTarget. A session that has
+                             never stored the key, and has no driver target,
+                             still accepts any open plan stop.
       - route.driverTarget   {stopOrder, source:"driver"} when the driver has an
                              explicit current pin, or null when the chooser is the
                              cursor. Source driver applies only to this explicit
@@ -570,6 +584,16 @@ def build_route_payload(
         payload["route"]["stops"] = plan_stops
     if progress_revision is not None:
         payload["route"]["progressRevision"] = progress_revision
+    if progress_version is not _OMIT:
+        version = progress_version
+        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+            version = 0
+        payload["route"]["progressVersion"] = version
+    if advised_stop_order is not _OMIT:
+        if isinstance(advised_stop_order, int) and not isinstance(advised_stop_order, bool):
+            payload["route"]["advisedStopOrder"] = advised_stop_order
+        else:
+            payload["route"]["advisedStopOrder"] = None
     if driver_target is not _OMIT:
         if isinstance(driver_target, int) and not isinstance(driver_target, bool):
             payload["route"]["driverTarget"] = {"stopOrder": driver_target, "source": "driver"}

@@ -65,6 +65,17 @@ def pacific_date() -> datetime.date:
     return datetime.datetime.now(ZoneInfo("America/Los_Angeles")).date()
 
 
+def pacific_minutes_now() -> int:
+    """Minutes after midnight in America/Los_Angeles.
+
+    Render's host clock is UTC. A time-of-day choice that reads that clock
+    picks a different stop than the Pacific school and event windows.
+    """
+    from zoneinfo import ZoneInfo
+    pt = datetime.datetime.now(ZoneInfo("America/Los_Angeles"))
+    return pt.hour * 60 + pt.minute
+
+
 
 # Latest planned-stop build only. The nightly builder rewrites every route-day it
 # rebuilds with one shared generated_at, but never deletes route-days it skipped,
@@ -720,15 +731,14 @@ def resolve_live_route(
                 "position": position}
 
     from .advisor import advise_plan
-    now = datetime.datetime.now().astimezone().hour * 60 + datetime.datetime.now().astimezone().minute if now_minutes is None else now_minutes
+    # One Pacific clock for the fallback plan and the live chooser. Callers
+    # that pass now_minutes (tests, replays) are already speaking that clock.
+    now = pacific_minutes_now() if now_minutes is None else now_minutes
     advice = advise_plan(stops, served_orders=served_orders or set(), skipped_orders=skipped_orders or set(),
                          events=events or [], now_minutes=now)
     if use_chooser:
         from . import eta, decision_store
         from zoneinfo import ZoneInfo
-        if now_minutes is None:
-            pt = datetime.datetime.now(ZoneInfo('America/Los_Angeles'))
-            now = pt.hour * 60 + pt.minute
         state = chooser_state or {}
         if session_id and not reset_chooser:
             state = decision_store.load(cur, session_id, schema)
@@ -761,14 +771,6 @@ def resolve_live_route(
             advice['reason_code'] = 'eta_unavailable'
         if 'state' in advice:
             advice['state']['scope'] = scope
-        if driver_progress is not None:
-            from .driver_progress import merge_into_advice
-            merge_into_advice(advice, driver_progress)
-        if session_id and 'audit' in advice:
-            advice['audit_id'] = decision_store.append(cur, session_id, schema, advice)
-        if chooser_state is not None and 'state' in advice:
-            chooser_state.clear()
-            chooser_state.update(advice['state'])
     stop = dict(advice["next_stop"]) if advice["next_stop"] else None
     # An explicit Jump, Back, or Start Over pins the cab cursor. It does not
     # rewrite the chooser's school latch and it does not mark other stops.
@@ -802,6 +804,31 @@ def resolve_live_route(
         if nearest is not None:
             stop = dict(nearest)
             legacy_index = next((i for i, candidate in enumerate(stops) if candidate is nearest), None)
+    # The forward list is finished and the driver has not jumped back. The
+    # shipped iPad follows an integer nextStop whenever the revision increased
+    # and the target is null, so the chooser must not hand it an earlier stop.
+    if isinstance(driver_progress, dict) and driver_progress.get("forwardExhausted") is True:
+        held_target = driver_progress.get("targetOrder")
+        if isinstance(held_target, bool) or not isinstance(held_target, int):
+            stop = None
+            driver_pinned = False
+    # Record only the pin that build will post. A routine poll does not copy
+    # the chooser's stop into advisedStopOrder.
+    advice_persisted = False
+    if use_chooser and isinstance(advice, dict) and isinstance(advice.get("state"), dict):
+        from .driver_progress import merge_into_advice, shown_order, sync_client_pin
+        if isinstance(driver_progress, dict):
+            updated = sync_client_pin(driver_progress, shown_order(stop))
+            driver_progress.clear()
+            driver_progress.update(updated)
+            merge_into_advice(advice, driver_progress)
+        if session_id and "audit" in advice:
+            from . import decision_store
+            advice["audit_id"] = decision_store.append(cur, session_id, schema, advice)
+            advice_persisted = True
+        if chooser_state is not None:
+            chooser_state.clear()
+            chooser_state.update(advice["state"])
     if stop is not None and stop.get("kind") != "event":
         _grade_stop(cur, stop, route_id, dow)
         _attach_live_eta(cur, stop, truck_no, position=position)
@@ -885,4 +912,6 @@ def resolve_live_route(
             "match_plan": advice["plan"],
             "plan_source": (stops[0].get("plan_source") if stops and isinstance(stops[0], dict) else None) or "algorithm",
             # Server-internal live fix (speed, fix_age_s). Not copied onto the wire.
-            "position": position}
+            "position": position,
+            # The poll already wrote advisedStopOrder for this next_stop.
+            "advice_persisted": advice_persisted}

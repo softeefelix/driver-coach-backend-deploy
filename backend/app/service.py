@@ -50,6 +50,7 @@ from typing import Any, Optional
 
 import psycopg2
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import assignment, breaks, flagstate, geotab, jobber, liveness, no_idle, profiles, roster, routes
@@ -89,13 +90,21 @@ from .config import flag_config, mapbox_token
 from .db import DEFAULT_SCHEMA, connect
 from .motion import phase_for_fix
 from .driver_progress import (
+    OutcomeConflict,
     ProgressConflict,
+    accepts_outcome,
     bump,
+    cursor_order,
     empty_progress,
     first_stop_order,
     from_state,
+    next_open_after,
+    is_repeat,
     plan_stop,
     require_revision,
+    shown_order,
+    stamp,
+    sync_client_pin,
 )
 from .payload import build_plan_stops, build_route_payload, build_session_payload, friendly_stop_name
 from .refcore import DRIVING
@@ -386,48 +395,30 @@ def _plan_rows(raw) -> list:
     return raw if isinstance(raw, list) else json.loads(raw or "[]")
 
 
-def _advised_order(plan, served, skipped, state) -> Optional[int]:
-    """Chooser current stop. A school/event latch still wins when the driver has no target."""
-    from .advisor import advise_plan
-    current = advise_plan(
-        plan, served_orders=served, skipped_orders=skipped,
-        now_minutes=datetime.datetime.now().hour * 60 + datetime.datetime.now().minute,
-    )["next_stop"]
-    if school_slack.enabled() and isinstance(state, dict):
-        latched = next((
-            s for s in plan
-            if isinstance(s, dict) and school_slack.identity(s) == state.get("choice")
-            and s.get("stop_order") not in served | skipped
-        ), None)
-        if latched is not None:
-            current = latched
-        elif state.get("choice"):
-            current = None
-    if not isinstance(current, dict):
-        return None
-    order = current.get("stop_order")
-    if isinstance(order, bool) or not isinstance(order, int):
-        return None
-    return order
-
-
-def _current_outcome_order(plan, served, skipped, state, progress) -> Optional[int]:
-    """The only stop Done/Skip may write.
-
-    An explicit driver target is that stop. Otherwise the advised/latched stop
-    is, which keeps the school-before-filler rule when the driver has not jumped.
-    """
-    target = progress.get("targetOrder") if isinstance(progress, dict) else None
-    if plan_stop(plan, target) is not None:
-        return target
-    return _advised_order(plan, served, skipped, state)
+def _outcome_payload(session_id: str, outcome: str, stop_order: int, plan, progress) -> dict:
+    """Current cursor after a Done/Skip, including a repeat that changed nothing."""
+    current = from_state({"driverProgress": progress})
+    body = {
+        "session_id": session_id,
+        "outcome": outcome,
+        "stop_order": stop_order,
+        "progressRevision": current["revision"],
+        "progressVersion": current["progressVersion"],
+        "currentStopOrder": cursor_order(plan, current),
+    }
+    if "advisedStopOrder" in current:
+        body["advisedStopOrder"] = current["advisedStopOrder"]
+    return body
 
 
 def do_stop_outcome(req: StopOutcomeRequest, schema: str = DEFAULT_SCHEMA) -> dict:
-    """Persist a deliberate Done/Skip of the current stop. The plan snapshot stays.
+    """Persist a deliberate Done/Skip of the stop the last poll showed.
 
-    The route poll, office estimate, Jump, and Back do not call this. Jump and
-    Back use set-target, which does not mark the stops in between.
+    The accepted stop is the persisted ``advisedStopOrder``, or the driver's
+    explicit target. This does not call the chooser. A repeat of an outcome
+    that is already stored returns the current cursor and writes nothing.
+    After a new Done or Skip the cursor moves to the next open stop later in
+    the frozen plan. Jump and Back use set-target and do not call this.
     """
     if req.outcome not in {"done", "skip"}:
         raise ValueError("outcome must be done or skip")
@@ -448,11 +439,14 @@ def do_stop_outcome(req: StopOutcomeRequest, schema: str = DEFAULT_SCHEMA) -> di
             from .decision_store import append, load
             state = load(cur, req.session_id, schema)
             progress = from_state(state)
+            # A second tap of the stop just completed, or of the pin the cab is
+            # on, changes nothing. An older served stop is a conflict.
+            if is_repeat(plan, progress, req.outcome, req.stop_order, served, skipped):
+                return _outcome_payload(req.session_id, req.outcome, req.stop_order, plan, progress)
             if req.expected_revision is not None:
                 require_revision(progress, req.expected_revision)
-            current_order = _current_outcome_order(plan, served, skipped, state, progress)
-            if current_order is None or req.stop_order != current_order:
-                raise ValueError("outcome must target the advised current planned stop")
+            if not accepts_outcome(plan, progress, req.stop_order, served, skipped):
+                raise OutcomeConflict(cursor_order(plan, progress), progress["progressVersion"])
             if req.outcome == "done":
                 served.add(req.stop_order)
                 skipped.discard(req.stop_order)
@@ -464,22 +458,22 @@ def do_stop_outcome(req: StopOutcomeRequest, schema: str = DEFAULT_SCHEMA) -> di
                 "skipped_stop_orders=%s::jsonb WHERE session_id=%s",
                 (json.dumps(sorted(served)), json.dumps(sorted(skipped)), req.session_id),
             )
-            target = progress.get("targetOrder")
-            if target == req.stop_order:
-                target = None
+            # Forward only. An earlier open stop stays open until Jump, Back,
+            # or Start over. Nothing later means the forward list is finished:
+            # the next poll must not hand the iPad that earlier stop.
+            nxt = next_open_after(plan, served, skipped, req.stop_order)
+            progress = dict(progress)
+            progress["lastOutcomeOrder"] = req.stop_order
+            progress["lastOutcome"] = req.outcome
+            progress = bump(progress, nxt, exhausted=nxt is None)
             stored = dict(state) if isinstance(state, dict) else {}
-            stored["driverProgress"] = bump(progress, target)
+            stored["driverProgress"] = progress
             append(cur, req.session_id, schema, {
                 "audit": {"kind": "stop-outcome", "stopOrder": req.stop_order, "outcome": req.outcome},
                 "state": stored,
             })
         conn.commit()
-    return {
-        "session_id": req.session_id,
-        "outcome": req.outcome,
-        "stop_order": req.stop_order,
-        "progressRevision": stored["driverProgress"]["revision"],
-    }
+    return _outcome_payload(req.session_id, req.outcome, req.stop_order, plan, progress)
 
 
 def do_heartbeat(req: HeartbeatRequest, schema: str = DEFAULT_SCHEMA) -> dict:
@@ -665,13 +659,60 @@ def remaining_master_orders(plan, served_orders, skipped_orders) -> list[int]:
 
 
 def _cursor_payload(plan, served, skipped, progress) -> dict:
-    return {
+    current = from_state({"driverProgress": progress})
+    payload = {
         "session_outcomes": session_outcome_snapshot(served, skipped),
         "remaining_stop_orders": remaining_master_orders(plan, served, skipped),
         "plan_stops": build_plan_stops(plan, served, skipped),
-        "progress_revision": progress["revision"],
-        "driver_target": progress.get("targetOrder"),
+        "progress_revision": current["revision"],
+        "driver_target": current["targetOrder"],
+        "progress_version": current["progressVersion"],
     }
+    # Omitted when the session has never published a pin. Null is an event.
+    if "advisedStopOrder" in current:
+        payload["advised_stop_order"] = current["advisedStopOrder"]
+    return payload
+
+
+def _publish_progress(cur, session_id: str, schema: str, progress) -> None:
+    """Append the cursor onto the latest chooser state. Does not touch outcomes."""
+    from .decision_store import append, load
+    state = load(cur, session_id, schema)
+    if not isinstance(state, dict):
+        state = {}
+    else:
+        state = dict(state)
+    state["driverProgress"] = stamp(progress)
+    stored = state["driverProgress"]
+    audit = {"kind": "advised-stop", "progressVersion": stored["progressVersion"]}
+    if "advisedStopOrder" in stored:
+        audit["advisedStopOrder"] = stored["advisedStopOrder"]
+    append(cur, session_id, schema, {
+        "audit": audit,
+        "state": state,
+    })
+
+
+def _sync_advised(cur, session_id: str, schema: str, progress, live) -> bool:
+    """Store the stop this poll is showing when the resolver has not already.
+
+    A missing chooser table leaves the poll on the cursor it already loaded.
+    Returns True when a new row was written.
+    """
+    shown = shown_order(live.get("next_stop") if isinstance(live, dict) else None)
+    updated = sync_client_pin(progress, shown)
+    if stamp(updated) == stamp(progress):
+        return False
+    cur.execute("SAVEPOINT advised_stop_publish")
+    try:
+        _publish_progress(cur, session_id, schema, updated)
+        cur.execute("RELEASE SAVEPOINT advised_stop_publish")
+    except psycopg2.errors.UndefinedTable:
+        cur.execute("ROLLBACK TO SAVEPOINT advised_stop_publish")
+        return False
+    progress.clear()
+    progress.update(updated)
+    return True
 
 
 def _conflict_body(exc: ProgressConflict) -> dict:
@@ -932,6 +973,7 @@ def do_route(session_id: str, schema: str = DEFAULT_SCHEMA) -> dict:
                 session_id=session_id, schema=schema, driver_progress=progress,
             )
             live = _apply_target(live, frozen_plan, progress)
+            published_advice = _sync_advised(cur, session_id, schema, progress, live)
             # Geotab still tracks the truck. Park phase, gear-126 history, and a
             # pass-by near a later pin are an office estimate only — never folded
             # into served/skipped, and never used to rebuild the cab cursor.
@@ -1011,6 +1053,10 @@ def do_route(session_id: str, schema: str = DEFAULT_SCHEMA) -> dict:
                 target = progress.get("targetOrder") if isinstance(progress, dict) else None
                 if isinstance(target, bool) or not isinstance(target, int):
                     target = None
+                if target is None and isinstance(progress, dict) and "advisedStopOrder" in progress:
+                    advised = progress.get("advisedStopOrder")
+                    if isinstance(advised, int) and not isinstance(advised, bool):
+                        target = advised
                 suggestions = nudge_suggestions.for_poll(
                     cur,
                     session_id=session_id,
@@ -1059,9 +1105,9 @@ def do_route(session_id: str, schema: str = DEFAULT_SCHEMA) -> dict:
                 geotab_adherence=adherence,
                 **_cursor_payload(frozen_plan, served_orders, skipped_orders, progress),
             )
-        # Confirmed stop outcomes are not written here. A no-idle/break transition
-        # or school-slack decision audit may still commit; those are not outcomes.
-        if school_slack.enabled() or wrote_shift:
+        # Confirmed stop outcomes are not written here. A no-idle/break transition,
+        # a school-slack decision audit, or the advised-stop cursor may still commit.
+        if school_slack.enabled() or wrote_shift or published_advice:
             conn.commit()
         else:
             conn.rollback()
@@ -1100,11 +1146,21 @@ def confirm_assignment(req: ConfirmAssignmentRequest) -> dict:
 
 
 @app.post("/driver-coach/v1/stop-outcome")
-def stop_outcome(req: StopOutcomeRequest) -> dict:
+def stop_outcome(req: StopOutcomeRequest):
     try:
         return do_stop_outcome(req)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except OutcomeConflict as e:
+        # Top-level contract for the cab resync. Not FastAPI's {"detail": ...} wrap.
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": "outcome_not_current",
+                "currentStopOrder": e.current_stop_order,
+                "progressVersion": e.progress_version,
+            },
+        )
     except ProgressConflict as e:
         raise HTTPException(status_code=409, detail=_conflict_body(e))
     except ValueError as e:
