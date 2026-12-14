@@ -362,7 +362,13 @@ def test_poll_payload_carries_nudge_and_break_without_clobbering_refuel():
         next_stop=None, route_cluster_id=42, phase="driving", coached=False,
         nudge=None, break_state=resting,
     )
-    assert nominal["nudge"] is None and nominal["break"] == resting and "coach" not in nominal
+    assert nominal["nudge"] is None and nominal["break"] == resting
+    # Voice-coach copy is on every poll. Grade stays coached-only.
+    assert "nextStopGrade" not in nominal["coach"]
+    assert payload["coach"]["nextStopGrade"] == 1
+    assert payload["coach"]["checklists"] == nominal["coach"]["checklists"]
+    assert payload["coach"]["quiet"] == nominal["coach"]["quiet"]
+    assert payload["coach"]["enabled"] is False and nominal["coach"]["enabled"] is False
     untouched = build_route_payload(
         next_stop=None, route_cluster_id=42, phase="driving", coached=False,
     )

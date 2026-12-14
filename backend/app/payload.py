@@ -29,6 +29,7 @@ from typing import Optional
 
 from .refcore import ResolvedFlags
 from .refuel import Reminder
+from .voice_coach import poll_coach
 
 # Verbatim from app/src/core/grade.js GRADE (the whole coached vocabulary).
 _GRADE_COPY = {
@@ -461,6 +462,7 @@ def build_route_payload(
     driver_target: object = _OMIT,
     progress_version: object = _OMIT,
     advised_stop_order: object = _OMIT,
+    truck_no: Optional[int] = None,
 ) -> dict:
     """The disguise-safe body for GET /driver-coach/v1/route (the live poll).
 
@@ -481,9 +483,14 @@ def build_route_payload(
       - mapboxToken     the PUBLIC (pk.) Mapbox token the client's Mapbox GL JS map
                         inits with — fine to expose; absent/omitted when unset.
       - coach.nextStopGrade  the REAL updated grade (1|2) — ONLY when coached, and
-                             ONLY inside the coach bundle (present-iff-coached), so a
-                             nominal poll carries NO grade value to diff. Mirrors the
-                             signin disguise boundary exactly.
+                             ONLY inside the coach bundle, so a nominal poll carries
+                             NO grade value to diff. Mirrors the signin disguise
+                             boundary exactly.
+      - coach.enabled        voice coach on for this truck (allowlist, default off).
+                             Identical in both modes. Old clients ignore it.
+      - coach.checklists     server checklist definitions. Spoken `say` lines are
+                             identical for coached and nominal drivers.
+      - coach.quiet          voice rate limits. Identical in both modes.
       - banner               an optional existing iPad banner-channel command. The
                              refuel policy supplies only {kind:"refuel"}; its approved
                              client copy and acknowledgement behavior stay client-owned.
@@ -555,9 +562,12 @@ def build_route_payload(
                              location itself stays on map.truck / map.driven /
                              map.drivenStops. Omitted when the caller did not evaluate it.
 
-    A NOMINAL session's poll has no `coach` key — identical disguise contract as
-    build_session_payload. assert_disguise_safe re-checks the top-level forbidden set
-    AND that the `map` object carries none of the forbidden keys.
+    Sign-in (build_session_payload) still omits `coach` for a nominal driver.
+    This poll always includes the voice-coach fields. A nominal poll's `coach`
+    has enabled/checklists/quiet and no nextStopGrade, so the shipped iPad grade
+    fold stays null. A coached poll keeps nextStopGrade and adds the same copy.
+    assert_disguise_safe re-checks the top-level forbidden set AND that the `map`
+    object carries none of the forbidden keys.
     """
     payload: dict = {
         # The selected Master Route cluster is operational (not coaching state). Keep
@@ -669,12 +679,16 @@ def build_route_payload(
     # `signedIn` is resolved on the server, never guessed by the browser.
     if ticker is not None:
         payload["ticker"] = ticker
+    # Voice-coach copy is operational and identical in both modes. nextStopGrade
+    # stays coached-only so a nominal poll still has no grade to diff.
+    voice = poll_coach(truck_no)
     if coached:
         grade = _DEFAULT_GRADE
         if next_stop and isinstance(next_stop.get("grade"), int) and next_stop["grade"] in (1, 2):
             grade = next_stop["grade"]
-        # grade rides INSIDE the coach bundle (present-iff-coached), never top level.
-        payload["coach"] = {"nextStopGrade": grade}
+        payload["coach"] = {"nextStopGrade": grade, **voice}
+    else:
+        payload["coach"] = voice
     # No-idle and break state are operational facts, identical in both modes.
     # Null nudge is meaningful: it clears a banner the previous poll raised.
     if nudge is not _OMIT:
