@@ -33,5 +33,23 @@
     "lunch_allowance": 1,
     "break_allowance": 1,
     "overrun_grace_s": 60
+  },
+  "voice_coach": {
+    "_doc": "Placeholder morning and shutdown lines. Edit checklists here. The route poll ships this list. Kinds are only start_of_shift and end_of_shift. trucks applies when DRIVER_COACH_VOICE_TRUCKS is unset.",
+    "trucks": [],
+    "checklists": [
+      {
+        "kind": "start_of_shift",
+        "items": [
+          {"id": "morning_placeholder", "say": "Morning check placeholder.", "label": "Morning"}
+        ]
+      },
+      {
+        "kind": "end_of_shift",
+        "items": [
+          {"id": "shutdown_placeholder", "say": "Shutdown check placeholder.", "label": "Shutdown"}
+        ]
+      }
+    ]
   }
 }

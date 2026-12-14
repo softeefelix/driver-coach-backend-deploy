@@ -13,6 +13,8 @@ seams + the production-ization roster/route feeds:
   POST /driver-coach/v1/square-offline/start   mark Square offline (60-minute cap)
   POST /driver-coach/v1/square-offline/end     end that mark early
   GET  /driver-coach/v1/idle-exclusions        office read for Hermes, no driver session
+  POST /driver-coach/v1/checklist/run      driver session; offline checklist batch
+  GET  /driver-coach/v1/checklists         office read of checklist runs for a day
 
 signin: {name, truck} -> Jobber driver-of-record -> REAL driver_profiles snapshot
 -> resolve_flags() (frozen for the session) -> disguise-safe payload (no boolean on
@@ -54,7 +56,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import assignment, breaks, flagstate, geotab, jobber, liveness, no_idle, profiles, roster, routes
-from . import idle_scorecard, idle_status, nudge_suggestions, office_key, square_offline
+from . import idle_scorecard, idle_status, nudge_suggestions, office_key, square_offline, voice_coach
 from . import events as events_mod
 
 
@@ -227,6 +229,15 @@ class BreakEndRequest(BaseModel):
 
 class SquareOfflineRequest(BaseModel):
     session_id: str
+
+
+class ChecklistBatchRequest(BaseModel):
+    """Offline queue flush. Truck and driver come from the session, not the body."""
+
+    session_id: str
+    runs: list = Field(default_factory=list)
+
+    model_config = ConfigDict(extra="ignore")
 
 
 # --------------------------------------------------------------------------- #
@@ -602,6 +613,36 @@ def do_end_square_offline(req: SquareOfflineRequest, schema: str = DEFAULT_SCHEM
             payload = square_offline.end(cur, session_id=req.session_id, now=now)
         conn.commit()
         return payload
+
+
+def do_checklist_run(req: ChecklistBatchRequest, schema: str = DEFAULT_SCHEMA) -> dict:
+    """Store an offline checklist batch for the signed-in session.
+
+    Idempotent on client_run_id. A repeat returns 200 and does not insert again.
+    Truck and driver are taken from the session row.
+    """
+    with connect(schema=schema, autocommit=False) as conn:
+        with conn.cursor() as cur:
+            results = voice_coach.store_runs(cur, req.session_id, req.runs)
+        conn.commit()
+    return {"ok": True, "results": results}
+
+
+def do_checklists(day: Optional[str] = None, schema: str = DEFAULT_SCHEMA) -> dict:
+    """Office read of one Pacific day's checklist runs. No driver session.
+
+    The caller has already checked the office key. This function does not
+    receive that header and does not log it.
+    """
+    from .holds import pacific_day, parse_day
+
+    now = no_idle.utcnow()
+    day_value = pacific_day(now) if day is None else parse_day(day)
+    with connect(schema=schema, readonly=True) as conn:
+        with conn.cursor() as cur:
+            body = voice_coach.summarize(cur, day_value)
+        conn.rollback()
+    return body
 
 
 def do_idle_exclusions(day: Optional[str] = None, schema: str = DEFAULT_SCHEMA) -> dict:
@@ -1103,6 +1144,7 @@ def do_route(session_id: str, schema: str = DEFAULT_SCHEMA) -> dict:
                 last_sale=_last_sale_wire(sale),
                 driver_scorecard=driver_scorecard,
                 geotab_adherence=adherence,
+                truck_no=int(truck_no) if isinstance(truck_no, int) and not isinstance(truck_no, bool) else None,
                 **_cursor_payload(frozen_plan, served_orders, skipped_orders, progress),
             )
         # Confirmed stop outcomes are not written here. A no-idle/break transition,
@@ -1255,6 +1297,42 @@ def end_square_offline(req: SquareOfflineRequest) -> dict:
         raise HTTPException(status_code=e.status, detail=e.detail)
     except psycopg2.errors.UndefinedTable:
         raise HTTPException(status_code=503, detail="square offline storage is not migrated")
+    except Exception as e:  # pragma: no cover
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/driver-coach/v1/checklist/run")
+def post_checklist_run(req: ChecklistBatchRequest) -> dict:
+    """Driver-authenticated checklist flush. Unknown session is 404."""
+    try:
+        return do_checklist_run(req)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except voice_coach.ChecklistError as e:
+        raise HTTPException(status_code=400, detail=e.detail)
+    except psycopg2.errors.UndefinedTable:
+        raise HTTPException(status_code=503, detail="checklist storage is not migrated")
+    except Exception as e:  # pragma: no cover
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/driver-coach/v1/checklists")
+def get_checklists(
+    day: Optional[str] = None,
+    x_dc_office_key: Optional[str] = Header(default=None, alias=office_key.HEADER_NAME),
+) -> dict:
+    """Office read. Same gate as idle-exclusions.
+
+    When ``DC_OFFICE_KEY`` is set, ``X-DC-Office-Key`` must match. When it is
+    unset, the read stays open. The key is never logged and never returned.
+    """
+    office_key.require_office_read(x_dc_office_key)
+    try:
+        return do_checklists(day)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except psycopg2.errors.UndefinedTable:
+        raise HTTPException(status_code=503, detail="checklist storage is not migrated")
     except Exception as e:  # pragma: no cover
         raise HTTPException(status_code=500, detail=str(e))
 
